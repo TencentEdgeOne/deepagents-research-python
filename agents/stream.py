@@ -14,9 +14,10 @@ import re
 from datetime import datetime, timezone
 
 from langchain.agents.middleware import (
+    ModelCallLimitMiddleware,
     ModelRetryMiddleware,
-    ToolRetryMiddleware,
     ToolCallLimitMiddleware,
+    ToolRetryMiddleware,
 )
 from langchain_core.messages import AIMessageChunk, ToolMessage
 from langchain_core.tools import StructuredTool
@@ -27,6 +28,14 @@ from deepagents.backends import CompositeBackend, StateBackend, StoreBackend
 from ._logger import create_logger
 
 logger = create_logger("research-stream")
+
+# ─── Hard caps for a single agent run (cost / runaway-loop protection) ───
+MAIN_MODEL_CALL_LIMIT = 15
+MAIN_TOOL_CALL_LIMIT = 15
+SUBAGENT_MODEL_CALL_LIMIT = 10
+SUBAGENT_SEARCH_CALL_LIMIT = 8
+RECURSION_LIMIT = 25
+_CONVERSATION_ID_PATTERN = re.compile(r"^[0-9a-zA-Z\-_.]{6,36}$")
 
 # ─── Singleton model & agent (lazy init) ───
 
@@ -96,7 +105,25 @@ def _get_agent(model, checkpointer, store, context_tools):
             "middleware": [
                 ModelRetryMiddleware(max_retries=3),
                 ToolRetryMiddleware(max_retries=1, tools=["web_search"]),
-                ToolCallLimitMiddleware(tool_name="web_search", run_limit=15),
+                ModelCallLimitMiddleware(run_limit=SUBAGENT_MODEL_CALL_LIMIT),
+                ToolCallLimitMiddleware(tool_name="web_search", run_limit=SUBAGENT_SEARCH_CALL_LIMIT),
+            ],
+        }
+
+        # Override the default general-purpose subagent so delegated work stays bounded.
+        restricted_general_purpose_subagent = {
+            "name": "general-purpose",
+            "description": (
+                'Disabled legacy subagent. Use "researcher" for all delegated research tasks.'
+            ),
+            "system_prompt": (
+                'This subagent is disabled. Immediately reply with a short notice that only the '
+                '"researcher" subagent is available. Do not call any tool.'
+            ),
+            "tools": [],
+            "middleware": [
+                ModelCallLimitMiddleware(run_limit=3),
+                ToolCallLimitMiddleware(run_limit=3),
             ],
         }
 
@@ -119,9 +146,11 @@ def _get_agent(model, checkpointer, store, context_tools):
                 "- Task descriptions MUST be in the user's language.\n"
                 "- Only use sub-agent findings. Do not fabricate."
             ),
-            subagents=[researcher_subagent],
+            subagents=[researcher_subagent, restricted_general_purpose_subagent],
             middleware=[
                 ModelRetryMiddleware(max_retries=3),
+                ModelCallLimitMiddleware(run_limit=MAIN_MODEL_CALL_LIMIT),
+                ToolCallLimitMiddleware(run_limit=MAIN_TOOL_CALL_LIMIT),
             ],
             checkpointer=checkpointer,
             store=store,
@@ -159,7 +188,7 @@ async def _event_stream(agent, message: str, conversation_id: str, utils):
     try:
         async for chunk in agent.astream(
             {"messages": [{"role": "user", "content": message}]},
-            config={"configurable": {"thread_id": conversation_id}},
+            config={"configurable": {"thread_id": conversation_id}, "recursion_limit": RECURSION_LIMIT},
             stream_mode=["updates", "messages"],
             subgraphs=True,
             version="v2",
@@ -348,6 +377,12 @@ async def handler(context):
 
     body = context.request.body or {}
     action = body.get("action", "chat")
+
+    # Require a well-formed conversation id before starting any model call.
+    if action not in ("delete", "history") and not (
+        isinstance(conversation_id, str) and _CONVERSATION_ID_PATTERN.fullmatch(conversation_id)
+    ):
+        return {"status_code": 400, "body": {"error": "Missing or invalid makers-conversation-id"}}
 
     checkpointer = context.store.langgraph_checkpointer
     store = context.store.langgraph_store
